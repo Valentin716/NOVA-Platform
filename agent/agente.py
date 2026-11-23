@@ -76,6 +76,29 @@ def capturar_pantalla_b64(calidad: int = 55, ancho_max: int = 1024) -> str | Non
         return None
 
 
+def _intentar_abrir_camara():
+    candidatos = [0, 1, "/dev/video0", "/dev/video1"]
+    backends = [cv2.CAP_ANY, cv2.CAP_V4L2]
+
+    for backend in backends:
+        for src in candidatos:
+            try:
+                cap = cv2.VideoCapture(src, backend)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+
+                time.sleep(0.15)
+                ret, frame = cap.read()
+                if ret and frame is not None and getattr(frame, "size", 0) > 0:
+                    print(f"[CAMARA] Cámara abierta en '{src}' (backend={backend}).")
+                    return cap
+                cap.release()
+            except Exception:
+                pass
+    return None
+
+
 def set_camara(activar: bool):
     global CAMARA_ACTIVA, CAPTURA_CAMARA
     CAMARA_ACTIVA = bool(activar)
@@ -99,32 +122,25 @@ def set_camara(activar: bool):
         print("[CAMARA] Cámara ya activa.")
         return
 
-    es_linux = platform.system().lower() == "linux"
-    for idx in range(4):
-        cap = cv2.VideoCapture(idx, cv2.CAP_V4L2) if es_linux else cv2.VideoCapture(idx)
-        if cap.isOpened():
-            ret, frame = cap.read()
-            if ret and frame is not None:
-                CAPTURA_CAMARA = cap
-                print(f"[CAMARA] Cámara activada en índice {idx}.")
-                return
-        cap.release()
-
-    print("[CAMARA] No se pudo abrir ninguna webcam funcional en los índices 0-3.")
-    CAMARA_ACTIVA = False
+    cap = _intentar_abrir_camara()
+    if cap is not None:
+        CAPTURA_CAMARA = cap
+    else:
+        print("[CAMARA] No se pudo abrir ninguna webcam funcional.")
+        CAPTURA_CAMARA = None
+        CAMARA_ACTIVA = False
 
 
 def capturar_camara_b64(calidad: int = 55, ancho_max: int = 640) -> str | None:
-    global CAPTURA_CAMARA
+    global CAMARA_ACTIVA, CAPTURA_CAMARA
     if not CAMARA_ACTIVA or cv2 is None or Image is None:
         return None
     if CAPTURA_CAMARA is None or not CAPTURA_CAMARA.isOpened():
-        set_camara(True)
-        if CAPTURA_CAMARA is None:
-            return None
+        CAMARA_ACTIVA = False
+        return None
     try:
         ret, frame = CAPTURA_CAMARA.read()
-        if not ret or frame is None:
+        if not ret or frame is None or getattr(frame, "size", 0) == 0:
             return None
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         img = Image.fromarray(rgb)
