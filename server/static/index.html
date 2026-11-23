@@ -243,6 +243,7 @@
 
     .chat-row {
       display: flex;
+      flex-wrap: wrap;
       gap: 8px;
     }
 
@@ -257,6 +258,7 @@
 
     input[type="text"] {
       flex: 1;
+      min-width: 160px;
     }
 
     .btn-primary {
@@ -286,6 +288,8 @@
         <div id="chat-box" class="box-log"></div>
         <form id="chat-form" class="chat-row">
           <select id="chat-target"></select>
+          <input id="chat-file" type="file" style="display: none;" />
+          <button type="button" id="btn-adjuntar" title="Adjuntar archivo (máx. 5 MB)">📎 Archivo</button>
           <input id="chat-input" type="text" placeholder="Escribe un mensaje..." autocomplete="off" />
           <button type="submit" class="btn-primary">Enviar</button>
         </form>
@@ -309,6 +313,8 @@
     const chatBox = document.getElementById("chat-box");
     const chatTarget = document.getElementById("chat-target");
     const chatForm = document.getElementById("chat-form");
+    const chatFile = document.getElementById("chat-file");
+    const btnAdjuntar = document.getElementById("btn-adjuntar");
     const chatInput = document.getElementById("chat-input");
     const serverDot = document.getElementById("server-dot");
     const serverStatus = document.getElementById("server-status");
@@ -464,6 +470,39 @@
       }
     }
 
+    btnAdjuntar.addEventListener("click", () => chatFile.click());
+
+    chatFile.addEventListener("change", () => {
+      const pcId = chatTarget.value;
+      const file = chatFile.files[0];
+      if (!file || !pcId) return;
+
+      const maxBytes = 5 * 1024 * 1024; // 5 MB
+      if (file.size > maxBytes) {
+        agregarLog(`El archivo '${file.name}' supera el límite de 5 MB.`);
+        chatFile.value = "";
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base64Data = String(reader.result).split(",")[1] || "";
+        enviarPayload({
+          destino: pcId,
+          pc_id: pcId,
+          accion: "archivo",
+          nombre: file.name,
+          contenido_base64: base64Data,
+          mensaje: chatInput.value.trim() || `Archivo enviado: ${file.name}`
+        });
+        agregarChat(`[Admin -> ${pcId}] 📎 ${file.name}`);
+        agregarLog(`Archivo '${file.name}' enviado a ${pcId}`);
+        chatFile.value = "";
+        chatInput.value = "";
+      };
+      reader.readAsDataURL(file);
+    });
+
     chatForm.addEventListener("submit", (e) => {
       e.preventDefault();
       const pcId = chatTarget.value;
@@ -499,12 +538,16 @@
 
           if (data.tipo === "estado" && pcId) {
             marcarConectado(pcId, Boolean(data.online));
+          } else if (data.tipo === "estado_pcs" && Array.isArray(data.pcs)) {
+            data.pcs.forEach((id) => marcarConectado(id, true));
           } else if (data.tipo === "pantalla" && pcId && data.imagen) {
             mostrarFrame(pcId, data.imagen, false);
           } else if (data.tipo === "camara" && pcId && data.imagen) {
             mostrarFrame(pcId, data.imagen, true);
           } else if (data.tipo === "chat" && pcId && data.mensaje) {
             agregarChat(`[${pcId} -> Admin]: ${data.mensaje}`);
+          } else if (data.tipo === "archivo" && pcId && data.nombre) {
+            agregarChat(`[${pcId} -> Admin] 📎 ${data.nombre}`);
           } else if (data.tipo === "log" && data.mensaje) {
             agregarLog(data.mensaje);
           } else if (pcId) {

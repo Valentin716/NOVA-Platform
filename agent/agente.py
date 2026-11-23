@@ -1,294 +1,380 @@
 import asyncio
 import base64
-from io import BytesIO
+import io
 import json
 import os
 import platform
 import subprocess
 import sys
+import time
+import urllib.parse
+
 import websockets
-
-SERVER_URL = os.getenv("MONITOR_SERVER_URL", "wss://nova-platform-id56.onrender.com")
-PC_ID = os.getenv("MONITOR_PC_ID", "PC-1")
-
-try:
-    import tkinter as tk
-    from tkinter import messagebox
-    HAS_TK = True
-except Exception:
-    HAS_TK = False
 
 try:
     import mss
     from PIL import Image
-    HAS_SCREEN = True
 except ImportError:
-    HAS_SCREEN = False
+    mss = None
+    Image = None
 
 try:
     import cv2
-    HAS_CAMERA = True
 except ImportError:
-    HAS_CAMERA = False
+    cv2 = None
 
 try:
     import numpy as np
     import sounddevice as sd
-    HAS_AUDIO = True
 except ImportError:
-    HAS_AUDIO = False
+    np = None
+    sd = None
 
+try:
+    import tkinter as tk
+    from tkinter import messagebox
+except ImportError:
+    tk = None
+    messagebox = None
+
+
+DEFAULT_SERVER_URL = "wss://nova-platform-id56.onrender.com"
 CAMARA_ACTIVA = False
+CAPTURA_CAMARA = None
 
 
-def construir_uri_agente(base_url: str, pc_id: str) -> str:
-    url = base_url.strip().rstrip("/")
-    if url.startswith("https://"):
-        url = "wss://" + url[len("https://"):]
-    elif url.startswith("http://"):
-        url = "ws://" + url[len("http://"):]
+def construir_ws_url(base_url: str, pc_id: str) -> str:
+    limpia = base_url.strip().rstrip("/")
+    if limpia.startswith("https://"):
+        limpia = "wss://" + limpia[len("https://"):]
+    elif limpia.startswith("http://"):
+        limpia = "ws://" + limpia[len("http://"):]
+    elif not limpia.startswith("wss://") and not limpia.startswith("ws://"):
+        limpia = "wss://" + limpia
 
-    if "/ws/agente/" in url:
-        url = url.split("/ws/agente/")[0]
+    if "/ws/agente/" in limpia:
+        return limpia
+    return f"{limpia}/ws/agente/{urllib.parse.quote(pc_id)}"
 
-    return f"{url}/ws/agente/{pc_id}"
 
-
-def mostrar_chat_emergente(mensaje: str, pc_id: str):
-    if not HAS_TK:
-        print(f"\n[CHAT ADMIN -> {pc_id}]: {mensaje}\n")
-        return
+def capturar_pantalla_b64(calidad: int = 55, ancho_max: int = 1024) -> str | None:
+    if mss is None or Image is None:
+        return None
     try:
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showinfo(f"Mensaje del Administrador - {pc_id}", mensaje)
-        root.destroy()
-    except Exception:
-        print(f"\n[CHAT ADMIN -> {pc_id}]: {mensaje}\n")
+        with mss.mss() as sct:
+            monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            shot = sct.grab(monitor)
+            img = Image.frombytes("RGB", shot.size, shot.rgb)
+            if img.width > ancho_max:
+                alto = int(img.height * (ancho_max / img.width))
+                img = img.resize((ancho_max, alto), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=calidad, optimize=True)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception as e:
+        print(f"[PANTALLA] Error capturando pantalla: {e}")
+        return None
+
+
+def set_camara(activar: bool):
+    global CAMARA_ACTIVA, CAPTURA_CAMARA
+    CAMARA_ACTIVA = bool(activar)
+
+    if not CAMARA_ACTIVA:
+        if CAPTURA_CAMARA is not None:
+            try:
+                CAPTURA_CAMARA.release()
+            except Exception:
+                pass
+            CAPTURA_CAMARA = None
+        print("[CAMARA] Cámara desactivada.")
+        return
+
+    if cv2 is None:
+        print("[CAMARA] OpenCV (cv2) no está instalado en este equipo.")
+        CAMARA_ACTIVA = False
+        return
+
+    if CAPTURA_CAMARA is None or not CAPTURA_CAMARA.isOpened():
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            print("[CAMARA] No se pudo abrir la webcam (índice 0).")
+            CAMARA_ACTIVA = False
+            return
+        CAPTURA_CAMARA = cap
+    print("[CAMARA] Cámara activada.")
+
+
+def capturar_camara_b64(calidad: int = 55, ancho_max: int = 640) -> str | None:
+    global CAPTURA_CAMARA
+    if not CAMARA_ACTIVA or cv2 is None or Image is None:
+        return None
+    if CAPTURA_CAMARA is None or not CAPTURA_CAMARA.isOpened():
+        set_camara(True)
+        if CAPTURA_CAMARA is None:
+            return None
+    try:
+        ret, frame = CAPTURA_CAMARA.read()
+        if not ret or frame is None:
+            return None
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+        if img.width > ancho_max:
+            alto = int(img.height * (ancho_max / img.width))
+            img = img.resize((ancho_max, alto), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=calidad, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception as e:
+        print(f"[CAMARA] Error leyendo frame: {e}")
+        return None
 
 
 def reproducir_audio(datos: dict, pc_id: str):
     frecuencia = float(datos.get("frecuencia", 880))
     duracion = float(datos.get("duracion", 0.6))
-    texto = datos.get("texto", "").strip()
+    texto = datos.get("texto", f"Alerta en {pc_id}")
+    print(f"[AUDIO -> {pc_id}] {texto} ({frecuencia} Hz / {duracion}s)")
 
-    if texto:
-        print(f"[AUDIO / AVISO -> {pc_id}]: {texto}")
-
-    if HAS_AUDIO:
+    if np is not None and sd is not None:
         try:
             fs = 44100
             t = np.linspace(0, duracion, int(fs * duracion), endpoint=False)
             onda = 0.25 * np.sin(2 * np.pi * frecuencia * t)
             sd.play(onda, samplerate=fs)
             sd.wait()
-            print(f"[AUDIO] Tono reproducido ({frecuencia} Hz) en {pc_id}.")
             return
         except Exception as e:
-            print(f"[AUDIO] Error con sounddevice: {e}")
+            print(f"[AUDIO] sounddevice falló, usando respaldo: {e}")
 
-    os_name = platform.system()
-    try:
-        if os_name == "Windows":
+    sistema = platform.system().lower()
+    if sistema == "windows":
+        try:
             import winsound
-            winsound.Beep(int(frecuencia), int(duracion * 1000))
-        elif os_name == "Linux":
-            if subprocess.run(["which", "paplay"], capture_output=True).returncode == 0:
-                subprocess.Popen(["paplay", "/usr/share/sounds/freedesktop/stereo/bell.oga"])
-            else:
-                print("\a", end="", flush=True)
-        else:
-            print("\a", end="", flush=True)
+            winsound.Beep(int(max(37, min(32767, frecuencia))), int(max(100, duracion * 1000)))
+            return
+        except Exception:
+            pass
+    print("\a", end="", flush=True)
+
+
+def mostrar_chat_emergente(mensaje: str, pc_id: str):
+    print(f"\n[CHAT -> {pc_id}]: {mensaje}\n")
+    if tk is None or messagebox is None:
+        return
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        messagebox.showinfo(f"Mensaje de Administración ({pc_id})", mensaje, parent=root)
+        root.destroy()
+    except Exception:
+        pass
+
+
+def guardar_archivo_recibido(datos: dict, pc_id: str):
+    nombre = os.path.basename(datos.get("nombre", "archivo_recibido")) or "archivo_recibido"
+    contenido_b64 = datos.get("contenido_base64", "")
+    if not contenido_b64:
+        print(f"[ARCHIVO] Sin contenido en '{nombre}'.")
+        return
+    try:
+        carpeta = os.path.join(os.getcwd(), "recibidos")
+        os.makedirs(carpeta, exist_ok=True)
+        ruta = os.path.join(carpeta, nombre)
+        with open(ruta, "wb") as f:
+            f.write(base64.b64decode(contenido_b64))
+        print(f"[ARCHIVO -> {pc_id}] Guardado en: {ruta}")
+        mostrar_chat_emergente(f"Archivo recibido: {nombre}\nGuardado en: {ruta}", pc_id)
     except Exception as e:
-        print(f"[AUDIO] No se pudo reproducir audio en {pc_id}: {e}")
+        print(f"[ARCHIVO] Error guardando '{nombre}': {e}")
+
+
+def bloquear_input_windows(bloquear: bool):
+    if platform.system().lower() != "windows":
+        print("[INPUT] Bloquear/desbloquear periféricos está pensado para Windows.")
+        return
+    try:
+        import ctypes
+        res = ctypes.windll.user32.BlockInput(bool(bloquear))
+        print(f"[INPUT] BlockInput({bloquear}) -> resultado={res}")
+    except Exception as e:
+        print(f"[INPUT] Error en BlockInput({bloquear}): {e}")
+
+
+def bloquear_web_dominio(dominio: str):
+    limpio = dominio.strip().lower().replace("http://", "").replace("https://", "").split("/")[0]
+    if not limpio:
+        return
+    sistema = platform.system().lower()
+    ruta_hosts = r"C:\Windows\System32\drivers\etc\hosts" if sistema == "windows" else "/etc/hosts"
+    linea = f"127.0.0.1 {limpio}"
+    try:
+        with open(ruta_hosts, "r", encoding="utf-8", errors="ignore") as f:
+            contenido = f.read()
+        if linea in contenido:
+            print(f"[WEB] '{limpio}' ya estaba bloqueado en {ruta_hosts}.")
+            return
+        with open(ruta_hosts, "a", encoding="utf-8") as f:
+            f.write(f"\n{linea}\n")
+        print(f"[WEB] Dominio '{limpio}' agregado a {ruta_hosts}.")
+    except PermissionError:
+        print(f"[WEB] Sin permisos para escribir en {ruta_hosts}. Ejecuta como Administrador o root.")
+    except Exception as e:
+        print(f"[WEB] Error bloqueando '{limpio}': {e}")
+
+
+def controlar_ping(permitir: bool):
+    sistema = platform.system().lower()
+    try:
+        if sistema == "windows":
+            if permitir:
+                subprocess.run(
+                    ["netsh", "advfirewall", "firewall", "delete", "rule", "name=NOVA_Block_ICMPv4"],
+                    check=False,
+                    capture_output=True,
+                )
+                print("[PING] Regla de bloqueo ICMPv4 eliminada.")
+            else:
+                subprocess.run(
+                    [
+                        "netsh",
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        "name=NOVA_Block_ICMPv4",
+                        "protocol=icmpv4:8,any",
+                        "dir=in",
+                        "action=block",
+                    ],
+                    check=False,
+                    capture_output=True,
+                )
+                print("[PING] Regla de bloqueo ICMPv4 aplicada.")
+        else:
+            valor = "0" if permitir else "1"
+            subprocess.run(["sysctl", "-w", f"net.ipv4.icmp_echo_ignore_all={valor}"], check=False)
+            print(f"[PING] icmp_echo_ignore_all={valor} aplicado.")
+    except Exception as e:
+        print(f"[PING] Error cambiando estado de ping: {e}")
+
+
+def apagar_equipo():
+    sistema = platform.system().lower()
+    print("[SISTEMA] Ejecutando orden de apagado...")
+    try:
+        if sistema == "windows":
+            subprocess.run(["shutdown", "/s", "/t", "0"], check=False)
+        else:
+            subprocess.run(["systemctl", "poweroff"], check=False)
+    except Exception as e:
+        print(f"[SISTEMA] Error al apagar: {e}")
 
 
 def ejecutar_comando_sistema(accion: str, datos: dict, pc_id: str):
-    global CAMARA_ACTIVA
-    os_name = platform.system()
-
-    if accion == "apagar":
-        try:
-            if os_name == "Windows":
-                res = subprocess.run(["shutdown", "/s", "/t", "0"], capture_output=True, text=True)
-            else:
-                res = subprocess.run(["systemctl", "poweroff"], capture_output=True, text=True)
-                if res.returncode != 0:
-                    res = subprocess.run(["poweroff"], capture_output=True, text=True)
-
-            if res.returncode != 0:
-                print(f"[APAGAR] Falló en {pc_id}: {res.stderr.strip() or 'revisa permisos de administrador/sudo'}")
-        except Exception as e:
-            print(f"[APAGAR] Error ejecutando apagado en {pc_id}: {e}")
-
-    elif accion == "prender_camara" or accion == "camara":
-        if "estado" in datos:
-            CAMARA_ACTIVA = bool(datos.get("estado"))
-        else:
-            CAMARA_ACTIVA = not CAMARA_ACTIVA
-        print(f"[CÁMARA] {'Activada' if CAMARA_ACTIVA else 'Desactivada'} en {pc_id} (HAS_CAMERA={HAS_CAMERA}).")
-
+    if accion == "prender_camara":
+        set_camara(True)
     elif accion == "apagar_camara":
-        CAMARA_ACTIVA = False
-        print(f"[CÁMARA] Desactivada en {pc_id}.")
-
-    elif accion == "prender_audio" or accion == "audio":
+        set_camara(False)
+    elif accion == "audio":
         reproducir_audio(datos, pc_id)
-
     elif accion == "bloquear_input":
-        if os_name == "Windows":
-            try:
-                import ctypes
-                ctypes.windll.user32.BlockInput(True)
-            except Exception as e:
-                print(f"[INPUT] Error al bloquear en Windows: {e}")
-        else:
-            print("[INPUT] bloquear_input disponible principalmente en Windows.")
-
+        bloquear_input_windows(True)
     elif accion == "desbloquear_input":
-        if os_name == "Windows":
-            try:
-                import ctypes
-                ctypes.windll.user32.BlockInput(False)
-            except Exception as e:
-                print(f"[INPUT] Error al desbloquear en Windows: {e}")
-
+        bloquear_input_windows(False)
     elif accion == "bloquear_web":
-        dominio = datos.get("dominio", "").strip()
-        if dominio:
-            hosts_path = r"C:\Windows\System32\drivers\etc\hosts" if os_name == "Windows" else "/etc/hosts"
-            try:
-                with open(hosts_path, "a", encoding="utf-8") as f:
-                    f.write(f"\n127.0.0.1 {dominio}\n")
-                print(f"[WEB] Dominio bloqueado en hosts: {dominio}")
-            except PermissionError:
-                print(f"[WEB] Sin permisos para editar {hosts_path}. Ejecuta como administrador/root.")
-            except Exception as e:
-                print(f"[WEB] Error al modificar hosts: {e}")
-
+        bloquear_web_dominio(datos.get("dominio", ""))
     elif accion == "denegar_ping":
-        try:
-            if os_name == "Windows":
-                subprocess.run(
-                    ["netsh", "advfirewall", "firewall", "add", "rule", "name=BlockICMP", "protocol=ICMPv4", "dir=in", "action=block"],
-                    capture_output=True,
-                )
-            elif os_name == "Linux":
-                subprocess.run(["sysctl", "-w", "net.ipv4.icmp_echo_ignore_all=1"], capture_output=True)
-        except Exception as e:
-            print(f"[PING] Error al denegar ping: {e}")
-
+        controlar_ping(False)
     elif accion == "permitir_ping":
-        try:
-            if os_name == "Windows":
-                subprocess.run(
-                    ["netsh", "advfirewall", "firewall", "delete", "rule", "name=BlockICMP"],
-                    capture_output=True,
-                )
-            elif os_name == "Linux":
-                subprocess.run(["sysctl", "-w", "net.ipv4.icmp_echo_ignore_all=0"], capture_output=True)
-        except Exception as e:
-            print(f"[PING] Error al permitir ping: {e}")
+        controlar_ping(True)
+    elif accion == "apagar":
+        apagar_equipo()
+    else:
+        print(f"[COMANDO] Acción desconocida '{accion}' recibida en {pc_id}.")
 
 
-async def enviar_pantalla(websocket, pc_id: str):
-    if not HAS_SCREEN:
-        return
-    try:
-        with mss.MSS() as sct:
-            monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            while True:
-                sct_img = sct.grab(monitor)
-                img = Image.frombytes("RGB", sct_img.size, sct_img.rgb)
-                img.thumbnail((800, 450))
-                buffer = BytesIO()
-                img.save(buffer, format="JPEG", quality=60)
-                img_str = base64.b64encode(buffer.getvalue()).decode("utf-8")
+async def bucle_streaming(ws, pc_id: str):
+    loop = asyncio.get_running_loop()
+    while True:
+        pantalla_b64 = await loop.run_in_executor(None, capturar_pantalla_b64)
+        if pantalla_b64:
+            await ws.send(json.dumps({
+                "tipo": "pantalla",
+                "pc_id": pc_id,
+                "imagen": pantalla_b64,
+            }))
 
-                await websocket.send(json.dumps({
-                    "tipo": "pantalla",
+        if CAMARA_ACTIVA:
+            cam_b64 = await loop.run_in_executor(None, capturar_camara_b64)
+            if cam_b64:
+                await ws.send(json.dumps({
+                    "tipo": "camara",
                     "pc_id": pc_id,
-                    "imagen": img_str,
+                    "imagen": cam_b64,
                 }))
-                await asyncio.sleep(1)
-    except asyncio.CancelledError:
-        pass
-    except Exception as e:
-        print(f"[PANTALLA] Envío detenido en {pc_id}: {e}")
+
+        await asyncio.sleep(1.0)
 
 
-async def enviar_camara(websocket, pc_id: str):
-    if not HAS_CAMERA:
-        return
-    cap = None
-    try:
-        while True:
-            if CAMARA_ACTIVA:
-                if cap is None or not cap.isOpened():
-                    cap = cv2.VideoCapture(0)
-                if cap and cap.isOpened():
-                    ret, frame = cap.read()
-                    if ret:
-                        frame = cv2.resize(frame, (640, 360))
-                        ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
-                        if ok:
-                            img_str = base64.b64encode(encoded.tobytes()).decode("utf-8")
-                            await websocket.send(json.dumps({
-                                "tipo": "camara",
-                                "pc_id": pc_id,
-                                "imagen": img_str,
-                            }))
-                await asyncio.sleep(0.25)
-            else:
-                if cap is not None and cap.isOpened():
-                    cap.release()
-                    cap = None
-                await asyncio.sleep(0.5)
-    except asyncio.CancelledError:
-        pass
-    except Exception as e:
-        print(f"[CÁMARA] Error en stream de {pc_id}: {e}")
-    finally:
-        if cap is not None and cap.isOpened():
-            cap.release()
+async def bucle_recepcion(ws, pc_id: str):
+    loop = asyncio.get_running_loop()
+    async for raw in ws:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+
+        accion = data.get("accion")
+        if not accion:
+            continue
+
+        if accion == "chat":
+            loop.run_in_executor(None, mostrar_chat_emergente, data.get("mensaje", ""), pc_id)
+        elif accion == "archivo":
+            loop.run_in_executor(None, guardar_archivo_recibido, data, pc_id)
+        else:
+            loop.run_in_executor(None, ejecutar_comando_sistema, accion, data, pc_id)
 
 
 async def conectar_agente(pc_id: str, server_url: str):
-    uri = construir_uri_agente(server_url, pc_id)
+    ws_url = construir_ws_url(server_url, pc_id)
     while True:
-        tasks = []
         try:
-            async with websockets.connect(uri, ping_interval=20, ping_timeout=20) as websocket:
-                print(f"Conectado exitosamente a {uri} como {pc_id}")
-                tasks.append(asyncio.create_task(enviar_pantalla(websocket, pc_id)))
-                if HAS_CAMERA:
-                    tasks.append(asyncio.create_task(enviar_camara(websocket, pc_id)))
+            print(f"[{time.strftime('%H:%M:%S')}] Conectando '{pc_id}' a {ws_url}...")
+            async with websockets.connect(
+                ws_url,
+                ping_interval=20,
+                ping_timeout=20,
+                max_size=10 * 1024 * 1024,
+            ) as ws:
+                print(f"[{time.strftime('%H:%M:%S')}] '{pc_id}' conectado.")
+                await ws.send(json.dumps({"tipo": "estado", "pc_id": pc_id, "online": True}))
 
-                async for message in websocket:
-                    data = json.loads(message)
-                    accion = data.get("accion")
-
-                    if accion == "chat":
-                        loop = asyncio.get_running_loop()
-                        loop.run_in_executor(None, mostrar_chat_emergente, data.get("mensaje", ""), pc_id)
-                    else:
-                        loop = asyncio.get_running_loop()
-                        loop.run_in_executor(None, ejecutar_comando_sistema, accion, data, pc_id)
-
+                tarea_envio = asyncio.create_task(bucle_streaming(ws, pc_id))
+                tarea_recepcion = asyncio.create_task(bucle_recepcion(ws, pc_id))
+                done, pending = await asyncio.wait(
+                    [tarea_envio, tarea_recepcion],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
         except Exception as e:
-            print(f"No se pudo conectar a {uri} ({e}). Reintentando en 5 segundos...")
-            await asyncio.sleep(5)
-        finally:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
+            print(f"[{time.strftime('%H:%M:%S')}] Conexión perdida ({e}). Reintentando en 4s...")
+            await asyncio.sleep(4)
+
+
+def main():
+    pc_id = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("NOVA_PC_ID", "MESA1-PC1")
+    server_url = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("NOVA_SERVER_URL", DEFAULT_SERVER_URL)
+
+    try:
+        asyncio.run(conectar_agente(pc_id, server_url))
+    except KeyboardInterrupt:
+        set_camara(False)
+        print("\nAgente detenido por el usuario.")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        PC_ID = sys.argv[1]
-    if len(sys.argv) > 2:
-        SERVER_URL = sys.argv[2]
-
-    print(f"Iniciando agente {PC_ID} hacia {construir_uri_agente(SERVER_URL, PC_ID)}...")
-    asyncio.run(conectar_agente(PC_ID, SERVER_URL))
+    main()
