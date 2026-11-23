@@ -61,7 +61,7 @@ def capturar_pantalla_b64(calidad: int = 55, ancho_max: int = 1024) -> str | Non
     if mss is None or Image is None:
         return None
     try:
-        with mss.mss() as sct:
+        with mss.MSS() as sct:
             monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
             shot = sct.grab(monitor)
             img = Image.frombytes("RGB", shot.size, shot.rgb)
@@ -95,14 +95,23 @@ def set_camara(activar: bool):
         CAMARA_ACTIVA = False
         return
 
-    if CAPTURA_CAMARA is None or not CAPTURA_CAMARA.isOpened():
-        cap = cv2.VideoCapture(0)
-        if not cap.isOpened():
-            print("[CAMARA] No se pudo abrir la webcam (índice 0).")
-            CAMARA_ACTIVA = False
-            return
-        CAPTURA_CAMARA = cap
-    print("[CAMARA] Cámara activada.")
+    if CAPTURA_CAMARA is not None and CAPTURA_CAMARA.isOpened():
+        print("[CAMARA] Cámara ya activa.")
+        return
+
+    es_linux = platform.system().lower() == "linux"
+    for idx in range(4):
+        cap = cv2.VideoCapture(idx, cv2.CAP_V4L2) if es_linux else cv2.VideoCapture(idx)
+        if cap.isOpened():
+            ret, frame = cap.read()
+            if ret and frame is not None:
+                CAPTURA_CAMARA = cap
+                print(f"[CAMARA] Cámara activada en índice {idx}.")
+                return
+        cap.release()
+
+    print("[CAMARA] No se pudo abrir ninguna webcam funcional en los índices 0-3.")
+    CAMARA_ACTIVA = False
 
 
 def capturar_camara_b64(calidad: int = 55, ancho_max: int = 640) -> str | None:
